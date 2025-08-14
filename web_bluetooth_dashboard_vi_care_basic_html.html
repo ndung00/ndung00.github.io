@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ViCare – Web Bluetooth (Basic)</title>
+  <style>
+    :root { --bg:#0b1220; --panel:#121a2b; --muted:#7d8aa6; --text:#e7eefc; --accent:#4da3ff; }
+    html,body{height:100%}
+    body{margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,Inter,Arial,sans-serif; background:linear-gradient(135deg,#0b1220 0%,#0f1a33 100%); color:var(--text);}
+    .wrap{max-width:940px; margin:0 auto; padding:24px;}
+    h1{font-size:20px; margin:0 0 8px}
+    .sub{color:var(--muted); font-size:13px; margin-bottom:16px}
+    .panel{background:rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.08); border-radius:16px; padding:16px; margin:12px 0}
+    .row{display:flex; gap:12px; flex-wrap:wrap; align-items:center}
+    button{background:var(--accent); color:#021024; border:none; padding:10px 14px; border-radius:12px; font-weight:600; cursor:pointer}
+    button.secondary{background:transparent; color:var(--text); border:1px solid rgba(255,255,255,0.18)}
+    input,select{background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.15); color:var(--text); padding:10px 12px; border-radius:12px}
+    .grid{display:grid; grid-template-columns:repeat(3,1fr); gap:12px}
+    .card{background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.12); border-radius:16px; padding:14px}
+    .label{font-size:11px; color:var(--muted);}
+    .big{font-size:28px; font-weight:800; margin-top:6px}
+    .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;}
+    .log{max-height:200px; overflow:auto; background:#0b1120; border:1px solid rgba(255,255,255,0.12); border-radius:12px; padding:10px}
+    .ok{color:#7CFFB2} .warn{color:#ffd36b} .bad{color:#ff7b7b}
+    .footer{margin-top:12px; color:var(--muted); font-size:12px}
+    @media (max-width:700px){.grid{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>ViCare – Web Bluetooth (Bản cơ bản)</h1>
+    <div class="sub">Kết nối trực tiếp với vòng tay BLE từ trình duyệt (Chrome/Edge). Yêu cầu chạy trên <b>HTTPS</b> hoặc <b>localhost</b>.</div>
+
+    <div class="panel">
+      <div class="row">
+        <button id="btnConnect">Kết nối thiết bị BLE</button>
+        <button id="btnDisconnect" class="secondary">Ngắt kết nối</button>
+        <label class="mono">Trạng thái: <span id="status">chưa kết nối</span></label>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label>Dịch vụ: 
+          <select id="serviceSelect">
+            <option value="heart_rate">Heart Rate (0x180D)</option>
+            <option value="health_thermometer">Health Thermometer (0x1809)</option>
+            <option value="custom">Tùy chỉnh UUID</option>
+          </select>
+        </label>
+        <input id="serviceUuid" placeholder="Service UUID (khi chọn Tùy chỉnh)" size="34" />
+        <input id="charUuid" placeholder="Characteristic UUID (khi chọn Tùy chỉnh)" size="38" />
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="label">Nhịp tim</div>
+        <div id="hr" class="big">-- bpm</div>
+      </div>
+      <div class="card">
+        <div class="label">Nhiệt độ cơ thể</div>
+        <div id="temp" class="big">-- °C</div>
+      </div>
+      <div class="card">
+        <div class="label">Thiết bị</div>
+        <div class="mono" id="dev">--</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="label">Nhật ký</div>
+      <div class="log mono" id="log"></div>
+      <div class="footer">Mẹo: Với cảm biến tuỳ chỉnh, nhập UUID dịch vụ/đặc tính do firmware quảng bá, sau đó kết nối và bật notifications.</div>
+    </div>
+  </div>
+
+<script>
+  const $ = (id)=>document.getElementById(id);
+  const log = (m, cls="")=>{ const d=document.createElement('div'); if(cls) d.className=cls; d.textContent = `[${new Date().toLocaleTimeString()}] ${m}`; $('log').prepend(d); };
+  const setStatus=(s)=> $('status').textContent=s;
+
+  let device=null, server=null, hrChar=null, tempChar=null, customChar=null;
+
+  function getSelectedService() {
+    const mode = $('serviceSelect').value;
+    if (mode === 'custom') return { service: $('serviceUuid').value.trim(), char: $('charUuid').value.trim() };
+    return { service: mode, char: null };
+  }
+
+  function parseHeartRate(value) {
+    // Spec: Heart Rate Measurement 0x2A37
+    const dv = value instanceof DataView ? value : new DataView(value.buffer || value);
+    const flags = dv.getUint8(0);
+    const hr16 = flags & 0x01;
+    const hr = hr16 ? dv.getUint16(1, true) : dv.getUint8(1);
+    return hr;
+  }
+
+  function parseIEEE11073Float(dv, offset) {
+    // 32-bit FLOAT (mantissa 24-bit, exponent 8-bit) little-endian
+    let raw = dv.getInt32(offset, true);
+    let mantissa = raw & 0x00FFFFFF; if (mantissa & 0x00800000) mantissa = mantissa | 0xFF000000; // sign extend
+    let exponent = (raw >> 24); // signed 8-bit
+    return mantissa * Math.pow(10, exponent);
+  }
+
+  function onHeartRateChanged(ev) {
+    try {
+      const hr = parseHeartRate(ev.target.value);
+      $('hr').textContent = `${hr} bpm`;
+      log(`HR = ${hr} bpm`, 'ok');
+    } catch (e) {
+      log(`Lỗi parse HR: ${e.message}`, 'bad');
+    }
+  }
+
+  function onTempChanged(ev) {
+    try {
+      const dv = ev.target.value; // DataView
+      // Temperature Measurement 0x2A1C: Flags(1) + Temp(4) + [optional fields]
+      const flags = dv.getUint8(0);
+      let c = parseIEEE11073Float(dv, 1);
+      // If unit is Fahrenheit (flag bit 0), convert to C
+      if (flags & 0x01) c = (c - 32) * 5/9;
+      $('temp').textContent = `${c.toFixed(2)} °C`;
+      log(`Temp = ${c.toFixed(2)} °C`, 'ok');
+    } catch (e) {
+      // Fallback: try Float32LE at byte 0
+      try {
+        const dv = ev.target.value;
+        const c2 = dv.getFloat32(0, true);
+        $('temp').textContent = `${c2.toFixed(2)} °C`;
+        log(`Temp (fallback) = ${c2.toFixed(2)} °C`, 'warn');
+      } catch (e2) {
+        log(`Lỗi parse Temp: ${e2.message}`, 'bad');
+      }
+    }
+  }
+
+  async function connect() {
+    try {
+      const sel = getSelectedService();
+      const filters = sel.service && sel.service !== 'custom' ? [{ services: [sel.service] }] : undefined;
+      const optionalServices = ['heart_rate','health_thermometer'];
+
+      device = await navigator.bluetooth.requestDevice({
+        filters,
+        optionalServices
+      });
+      $('dev').textContent = `${device.name || 'Không tên'} (${device.id})`;
+      device.addEventListener('gattserverdisconnected', onDisconnected);
+
+      setStatus('đang kết nối...');
+      server = await device.gatt.connect();
+      setStatus('đã kết nối');
+      log('Kết nối thành công', 'ok');
+
+      // Heart Rate
+      try {
+        const hrService = await server.getPrimaryService('heart_rate');
+        hrChar = await hrService.getCharacteristic('heart_rate_measurement');
+        await hrChar.startNotifications();
+        hrChar.addEventListener('characteristicvaluechanged', onHeartRateChanged);
+        log('Đã đăng ký Heart Rate notifications');
+      } catch(e){ log('Bỏ qua HR (không có dịch vụ)', 'warn'); }
+
+      // Temperature
+      try {
+        const thService = await server.getPrimaryService('health_thermometer');
+        tempChar = await thService.getCharacteristic('temperature_measurement');
+        await tempChar.startNotifications();
+        tempChar.addEventListener('characteristicvaluechanged', onTempChanged);
+        log('Đã đăng ký Temperature notifications');
+      } catch(e){ log('Bỏ qua Nhiệt độ (không có dịch vụ)', 'warn'); }
+
+      // Custom (nếu nhập UUID)
+      if (sel.service && sel.char) {
+        try {
+          const customSvc = await server.getPrimaryService(sel.service);
+          customChar = await customSvc.getCharacteristic(sel.char);
+          await customChar.startNotifications();
+          customChar.addEventListener('characteristicvaluechanged', (ev)=>{
+            // Hiển thị raw bytes
+            const dv = ev.target.value; let arr=[]; for(let i=0;i<dv.byteLength;i++) arr.push(dv.getUint8(i));
+            log(`Custom [${sel.char}] = [${arr.join(', ')}]`);
+          });
+          log('Đã đăng ký Custom characteristic');
+        } catch(e){ log('Không thể đăng ký Custom characteristic', 'bad'); }
+      }
+
+    } catch (e) {
+      setStatus('lỗi/kết nối thất bại');
+      log(`Lỗi kết nối: ${e.message}`, 'bad');
+    }
+  }
+
+  function onDisconnected(){ setStatus('mất kết nối'); log('Thiết bị đã ngắt', 'warn'); }
+
+  async function disconnect(){
+    try {
+      if (hrChar) { try { await hrChar.stopNotifications(); } catch {} hrChar.removeEventListener('characteristicvaluechanged', onHeartRateChanged); }
+      if (tempChar) { try { await tempChar.stopNotifications(); } catch {} tempChar.removeEventListener('characteristicvaluechanged', onTempChanged); }
+      if (device && device.gatt.connected) device.gatt.disconnect();
+    } catch(e) {}
+    setStatus('đã ngắt');
+  }
+
+  $('btnConnect').addEventListener('click', ()=>{
+    if (!('bluetooth' in navigator)) { alert('Trình duyệt không hỗ trợ Web Bluetooth. Hãy dùng Chrome/Edge trên desktop.'); return; }
+    connect();
+  });
+  $('btnDisconnect').addEventListener('click', disconnect);
+
+</script>
+</body>
+</html>
